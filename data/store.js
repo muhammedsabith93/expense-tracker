@@ -205,24 +205,32 @@ class Store {
     if (this.mongoInitPromise) return this.mongoInitPromise;
 
     this.mongoInitPromise = (async () => {
-      const uri = process.env.MONGODB_URI.trim();
-      const client = new MongoClient(uri);
-      await client.connect();
-      this.mongoClient = client;
-      this.db = client.db(process.env.MONGODB_DB || 'student_org_finance');
+      try {
+        const uri = process.env.MONGODB_URI.trim();
+        const client = new MongoClient(uri, {
+          serverSelectionTimeoutMS: 8000,
+          connectTimeoutMS: 8000
+        });
+        await client.connect();
+        this.mongoClient = client;
+        this.db = client.db(process.env.MONGODB_DB || 'student_org_finance');
 
-      // Seed default admin user and sample transactions if collections are empty
-      const usersCount = await this.db.collection('users').countDocuments();
-      if (usersCount === 0) {
-        const defaults = getDefaultData();
-        await this.db.collection('users').insertMany(defaults.users);
-        const txCount = await this.db.collection('transactions').countDocuments();
-        if (txCount === 0 && defaults.transactions.length > 0) {
-          await this.db.collection('transactions').insertMany(defaults.transactions);
+        // Seed default admin user and sample transactions if collections are empty
+        const usersCount = await this.db.collection('users').countDocuments();
+        if (usersCount === 0) {
+          const defaults = getDefaultData();
+          await this.db.collection('users').insertMany(defaults.users);
+          const txCount = await this.db.collection('transactions').countDocuments();
+          if (txCount === 0 && defaults.transactions.length > 0) {
+            await this.db.collection('transactions').insertMany(defaults.transactions);
+          }
         }
-      }
 
-      return this.db;
+        return this.db;
+      } catch (err) {
+        this.mongoInitPromise = null;
+        throw err;
+      }
     })();
 
     return this.mongoInitPromise;
