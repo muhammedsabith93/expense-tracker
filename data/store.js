@@ -2,6 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const os = require('os');
 const bcrypt = require('bcryptjs');
+const { MongoClient } = require('mongodb');
 
 // Determine database path with Serverless / Vercel (/var/task) read-only support
 function resolveDatabasePaths() {
@@ -34,13 +35,11 @@ function resolveDatabasePaths() {
     };
   }
 
-  // Ensure local directory exists
   try {
     if (!fs.existsSync(localDataDir)) {
       fs.mkdirSync(localDataDir, { recursive: true });
     }
   } catch (e) {
-    // If local dir fails (read only), fallback to tmp
     const tmpDir = path.join(os.tmpdir(), 'student-org-data');
     return {
       dir: tmpDir,
@@ -65,7 +64,7 @@ function getDefaultData() {
   const salt = bcrypt.genSaltSync(10);
   const adminPasswordHash = bcrypt.hashSync('admin123', salt);
   const now = new Date();
-  
+
   const todayStr = now.toISOString().split('T')[0];
   const yesterdayStr = new Date(Date.now() - 86400000).toISOString().split('T')[0];
   const threeDaysAgoStr = new Date(Date.now() - 86400000 * 3).toISOString().split('T')[0];
@@ -190,13 +189,49 @@ class Store {
   constructor() {
     this.memoryCache = null;
     this.paths = resolveDatabasePaths();
-    this.init();
+    this.mongoClient = null;
+    this.db = null;
+    this.mongoInitPromise = null;
+    this.initLocal();
   }
 
-  init() {
+  isMongoEnabled() {
+    return !!(process.env.MONGODB_URI && process.env.MONGODB_URI.trim());
+  }
+
+  async getDb() {
+    if (!this.isMongoEnabled()) return null;
+    if (this.db) return this.db;
+    if (this.mongoInitPromise) return this.mongoInitPromise;
+
+    this.mongoInitPromise = (async () => {
+      const uri = process.env.MONGODB_URI.trim();
+      const client = new MongoClient(uri);
+      await client.connect();
+      this.mongoClient = client;
+      this.db = client.db(process.env.MONGODB_DB || 'student_org_finance');
+
+      // Seed default admin user and sample transactions if collections are empty
+      const usersCount = await this.db.collection('users').countDocuments();
+      if (usersCount === 0) {
+        const defaults = getDefaultData();
+        await this.db.collection('users').insertMany(defaults.users);
+        const txCount = await this.db.collection('transactions').countDocuments();
+        if (txCount === 0 && defaults.transactions.length > 0) {
+          await this.db.collection('transactions').insertMany(defaults.transactions);
+        }
+      }
+
+      return this.db;
+    })();
+
+    return this.mongoInitPromise;
+  }
+
+  initLocal() {
+    if (this.isMongoEnabled()) return;
     try {
       if (!fs.existsSync(this.paths.file)) {
-        // If there is a bundled seed file at /var/task/data/database.json, try copying it to /tmp
         if (this.paths.seedFile && fs.existsSync(this.paths.seedFile)) {
           try {
             const seedContent = fs.readFileSync(this.paths.seedFile, 'utf8');
@@ -207,7 +242,6 @@ class Store {
             console.warn('Could not copy seed to tmp, initializing default:', copyErr.message);
           }
         }
-
         const initialData = getDefaultData();
         this.writeSync(initialData);
       }
@@ -218,9 +252,7 @@ class Store {
   }
 
   readSync() {
-    if (this.memoryCache) {
-      return this.memoryCache;
-    }
+    if (this.memoryCache) return this.memoryCache;
 
     try {
       if (fs.existsSync(this.paths.file)) {
@@ -236,7 +268,6 @@ class Store {
       console.warn('Error reading from disk file:', err.message);
     }
 
-    // Check seed file
     if (this.paths.seedFile && fs.existsSync(this.paths.seedFile)) {
       try {
         const raw = fs.readFileSync(this.paths.seedFile, 'utf8');
@@ -256,13 +287,10 @@ class Store {
 
   writeSync(data) {
     this.memoryCache = data;
-
-    // Attempt to write to file
     try {
       fs.writeFileSync(this.paths.temp, JSON.stringify(data, null, 2), 'utf8');
       fs.renameSync(this.paths.temp, this.paths.file);
     } catch (err) {
-      // If error is Read-Only File System (EROFS), redirect to os.tmpdir()
       if (err.code === 'EROFS' || (err.message && err.message.includes('read-only'))) {
         try {
           const fallbackDir = path.join(os.tmpdir(), 'student-org-data');
@@ -277,7 +305,6 @@ class Store {
           console.warn('Tmp write also failed, retaining memory state:', tmpErr.message);
         }
       } else {
-        // Fallback direct write
         try {
           fs.writeFileSync(this.paths.file, JSON.stringify(data, null, 2), 'utf8');
         } catch (e) {
@@ -288,14 +315,34 @@ class Store {
   }
 
   // Persistent Sessions
-  saveSession(token, session) {
+  async saveSession(token, session) {
+    const db = await this.getDb();
+    if (db) {
+      await db.collection('sessions').updateOne(
+        { token },
+        { $set: { token, ...session } },
+        { upsert: true }
+      );
+      return;
+    }
     const data = this.readSync();
     data.sessions[token] = session;
     this.writeSync(data);
   }
 
-  getSession(token) {
+  async getSession(token) {
     if (!token) return null;
+    const db = await this.getDb();
+    if (db) {
+      const session = await db.collection('sessions').findOne({ token });
+      if (session && session.expiresAt > Date.now()) {
+        return session;
+      }
+      if (session) {
+        await db.collection('sessions').deleteOne({ token });
+      }
+      return null;
+    }
     const data = this.readSync();
     const session = data.sessions[token];
     if (session && session.expiresAt > Date.now()) {
@@ -308,8 +355,13 @@ class Store {
     return null;
   }
 
-  deleteSession(token) {
+  async deleteSession(token) {
     if (!token) return;
+    const db = await this.getDb();
+    if (db) {
+      await db.collection('sessions').deleteOne({ token });
+      return;
+    }
     const data = this.readSync();
     if (data.sessions[token]) {
       delete data.sessions[token];
@@ -318,19 +370,29 @@ class Store {
   }
 
   // User management
-  findUserByUsername(username) {
+  async findUserByUsername(username) {
+    const db = await this.getDb();
+    if (db) {
+      const escaped = username.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return await db.collection('users').findOne({
+        username: { $regex: new RegExp(`^${escaped}$`, 'i') }
+      });
+    }
     const data = this.readSync();
     return data.users.find(u => u.username.toLowerCase() === username.toLowerCase());
   }
 
-  findUserById(id) {
+  async findUserById(id) {
+    const db = await this.getDb();
+    if (db) {
+      return await db.collection('users').findOne({ id });
+    }
     const data = this.readSync();
     return data.users.find(u => u.id === id);
   }
 
-  createUser({ username, password, name = '', role = 'member' }) {
-    const data = this.readSync();
-    const existing = data.users.find(u => u.username.toLowerCase() === username.toLowerCase());
+  async createUser({ username, password, name = '', role = 'member' }) {
+    const existing = await this.findUserByUsername(username);
     if (existing) {
       throw new Error('Username already exists');
     }
@@ -346,13 +408,29 @@ class Store {
       createdAt: new Date().toISOString()
     };
 
+    const db = await this.getDb();
+    if (db) {
+      await db.collection('users').insertOne(newUser);
+      return { id: newUser.id, username: newUser.username, name: newUser.name, role: newUser.role };
+    }
+
+    const data = this.readSync();
     data.users.push(newUser);
     this.writeSync(data);
     return { id: newUser.id, username: newUser.username, name: newUser.name, role: newUser.role };
   }
 
   // Transactions management
-  getTransactions() {
+  async getTransactions() {
+    const db = await this.getDb();
+    if (db) {
+      const docs = await db.collection('transactions').find({}).toArray();
+      return docs.sort((a, b) => {
+        const dateA = new Date(a.date || a.createdAt);
+        const dateB = new Date(b.date || b.createdAt);
+        return dateB - dateA;
+      });
+    }
     const data = this.readSync();
     return [...data.transactions].sort((a, b) => {
       const dateA = new Date(a.date || a.createdAt);
@@ -361,8 +439,7 @@ class Store {
     });
   }
 
-  addTransaction(txData, user) {
-    const data = this.readSync();
+  async addTransaction(txData, user) {
     const newTx = {
       id: 'tx_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
       type: txData.type,
@@ -379,12 +456,44 @@ class Store {
       updatedAt: new Date().toISOString()
     };
 
+    const db = await this.getDb();
+    if (db) {
+      await db.collection('transactions').insertOne(newTx);
+      return newTx;
+    }
+
+    const data = this.readSync();
     data.transactions.unshift(newTx);
     this.writeSync(data);
     return newTx;
   }
 
-  updateTransaction(id, updates) {
+  async updateTransaction(id, updates) {
+    const db = await this.getDb();
+    if (db) {
+      const current = await db.collection('transactions').findOne({ id });
+      if (!current) throw new Error('Transaction not found');
+
+      const category = updates.category !== undefined ? updates.category : current.category;
+      const type = updates.type !== undefined ? updates.type : current.type;
+
+      const updatedFields = {
+        type,
+        category,
+        amount: updates.amount !== undefined ? parseFloat(updates.amount) : current.amount,
+        title: updates.title !== undefined ? updates.title.trim() : current.title,
+        description: updates.description !== undefined ? updates.description.trim() : current.description,
+        person: updates.person !== undefined ? updates.person.trim() : current.person,
+        date: updates.date !== undefined ? updates.date : current.date,
+        debtType: category === 'debt' ? (updates.debtType || current.debtType || (type === 'income' ? 'receivable' : 'payable')) : null,
+        debtStatus: category === 'debt' ? (updates.debtStatus || current.debtStatus || 'pending') : null,
+        updatedAt: new Date().toISOString()
+      };
+
+      await db.collection('transactions').updateOne({ id }, { $set: updatedFields });
+      return { ...current, ...updatedFields };
+    }
+
     const data = this.readSync();
     const index = data.transactions.findIndex(t => t.id === id);
     if (index === -1) {
@@ -414,7 +523,15 @@ class Store {
     return updated;
   }
 
-  deleteTransaction(id) {
+  async deleteTransaction(id) {
+    const db = await this.getDb();
+    if (db) {
+      const current = await db.collection('transactions').findOne({ id });
+      if (!current) throw new Error('Transaction not found');
+      await db.collection('transactions').deleteOne({ id });
+      return current;
+    }
+
     const data = this.readSync();
     const index = data.transactions.findIndex(t => t.id === id);
     if (index === -1) {
@@ -425,7 +542,26 @@ class Store {
     return deleted;
   }
 
-  settleDebt(id, settlementDetails = {}) {
+  async settleDebt(id, settlementDetails = {}) {
+    const db = await this.getDb();
+    if (db) {
+      const tx = await db.collection('transactions').findOne({ id });
+      if (!tx) throw new Error('Transaction not found');
+      if (tx.category !== 'debt') throw new Error('Transaction is not a debt');
+
+      const updates = {
+        debtStatus: 'settled',
+        settledAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      if (settlementDetails.settlementCategory) {
+        updates.settlementCategory = settlementDetails.settlementCategory;
+      }
+
+      await db.collection('transactions').updateOne({ id }, { $set: updates });
+      return { ...tx, ...updates };
+    }
+
     const data = this.readSync();
     const tx = data.transactions.find(t => t.id === id);
     if (!tx) {
@@ -446,8 +582,16 @@ class Store {
     return tx;
   }
 
-  resetToDefault() {
+  async resetToDefault() {
     const defaultData = getDefaultData();
+    const db = await this.getDb();
+    if (db) {
+      await db.collection('transactions').deleteMany({});
+      if (defaultData.transactions.length > 0) {
+        await db.collection('transactions').insertMany(defaultData.transactions);
+      }
+      return defaultData;
+    }
     this.writeSync(defaultData);
     return defaultData;
   }

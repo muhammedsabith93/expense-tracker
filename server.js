@@ -18,7 +18,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const SESSION_LIFETIME = 1000 * 60 * 60 * 24 * 14; // 14 days
 
-function createSession(user) {
+async function createSession(user) {
   const token = crypto.randomUUID();
   const session = {
     userId: user.id,
@@ -27,31 +27,36 @@ function createSession(user) {
     role: user.role,
     expiresAt: Date.now() + SESSION_LIFETIME
   };
-  store.saveSession(token, session);
+  await store.saveSession(token, session);
   return token;
 }
 
-function authMiddleware(req, res, next) {
-  const authHeader = req.headers.authorization;
-  let token = null;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7);
-  } else if (req.cookies && req.cookies.auth_token) {
-    token = req.cookies.auth_token;
-  }
+async function authMiddleware(req, res, next) {
+  try {
+    const authHeader = req.headers.authorization;
+    let token = null;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.substring(7);
+    } else if (req.cookies && req.cookies.auth_token) {
+      token = req.cookies.auth_token;
+    }
 
-  if (!token) {
-    return res.status(401).json({ error: 'Authentication required. Please log in.' });
-  }
+    if (!token) {
+      return res.status(401).json({ error: 'Authentication required. Please log in.' });
+    }
 
-  const session = store.getSession(token);
-  if (!session) {
-    return res.status(401).json({ error: 'Session expired or invalid. Please log in again.' });
-  }
+    const session = await store.getSession(token);
+    if (!session) {
+      return res.status(401).json({ error: 'Session expired or invalid. Please log in again.' });
+    }
 
-  req.user = session;
-  req.token = token;
-  next();
+    req.user = session;
+    req.token = token;
+    next();
+  } catch (err) {
+    console.error('Auth middleware error:', err);
+    res.status(500).json({ error: 'Authentication error' });
+  }
 }
 
 // ---------------- HEALTH CHECK ROUTE ---------------- //
@@ -62,36 +67,40 @@ app.get('/api/health', (req, res) => {
 // ---------------- AUTH ROUTES ---------------- //
 
 // Current user check
-app.get('/api/auth/me', (req, res) => {
-  const authHeader = req.headers.authorization;
-  let token = null;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    token = authHeader.substring(7);
-  } else if (req.cookies && req.cookies.auth_token) {
-    token = req.cookies.auth_token;
-  }
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const authHeader = req.headers.authorization;
+    let token = null;
+    if (authHeader && authHeader.startsWith('Bearer ')) {
+      token = authHeader.substring(7);
+    } else if (req.cookies && req.cookies.auth_token) {
+      token = req.cookies.auth_token;
+    }
 
-  if (!token) {
-    return res.status(401).json({ user: null });
-  }
+    if (!token) {
+      return res.status(401).json({ user: null });
+    }
 
-  const session = store.getSession(token);
-  if (!session) {
-    return res.status(401).json({ user: null, message: 'Session expired' });
-  }
+    const session = await store.getSession(token);
+    if (!session) {
+      return res.status(401).json({ user: null, message: 'Session expired' });
+    }
 
-  res.json({ user: { username: session.username, name: session.name, role: session.role } });
+    res.json({ user: { username: session.username, name: session.name, role: session.role } });
+  } catch (err) {
+    res.status(500).json({ user: null, error: err.message });
+  }
 });
 
 // Login
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) {
       return res.status(400).json({ error: 'Username and password are required' });
     }
 
-    const user = store.findUserByUsername(username);
+    const user = await store.findUserByUsername(username);
     if (!user) {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
@@ -101,7 +110,7 @@ app.post('/api/auth/login', (req, res) => {
       return res.status(401).json({ error: 'Invalid username or password' });
     }
 
-    const token = createSession(user);
+    const token = await createSession(user);
 
     res.cookie('auth_token', token, {
       httpOnly: false,
@@ -126,7 +135,7 @@ app.post('/api/auth/login', (req, res) => {
 });
 
 // Register new coordinator
-app.post('/api/auth/register', (req, res) => {
+app.post('/api/auth/register', async (req, res) => {
   try {
     const { username, password, name } = req.body;
     if (!username || !password) {
@@ -136,8 +145,8 @@ app.post('/api/auth/register', (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 4 characters long' });
     }
 
-    const newUser = store.createUser({ username, password, name });
-    const token = createSession(newUser);
+    const newUser = await store.createUser({ username, password, name });
+    const token = await createSession(newUser);
 
     res.cookie('auth_token', token, {
       httpOnly: false,
@@ -156,10 +165,10 @@ app.post('/api/auth/register', (req, res) => {
 });
 
 // Logout
-app.post('/api/auth/logout', (req, res) => {
+app.post('/api/auth/logout', async (req, res) => {
   const token = req.cookies?.auth_token || (req.headers.authorization && req.headers.authorization.substring(7));
   if (token) {
-    store.deleteSession(token);
+    await store.deleteSession(token);
   }
   res.clearCookie('auth_token');
   res.json({ success: true, message: 'Logged out successfully' });
@@ -256,48 +265,56 @@ function calculateTotals(transactions) {
 }
 
 // Get Financial Summary Metrics
-app.get('/api/summary', authMiddleware, (req, res) => {
-  const transactions = store.getTransactions();
-  const summary = calculateTotals(transactions);
-  res.json(summary);
+app.get('/api/summary', authMiddleware, async (req, res) => {
+  try {
+    const transactions = await store.getTransactions();
+    const summary = calculateTotals(transactions);
+    res.json(summary);
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Error calculating summary' });
+  }
 });
 
 // Get Transactions (with filtering, search, sorting)
-app.get('/api/transactions', authMiddleware, (req, res) => {
-  let list = store.getTransactions();
-  const { type, category, debtStatus, search } = req.query;
+app.get('/api/transactions', authMiddleware, async (req, res) => {
+  try {
+    let list = await store.getTransactions();
+    const { type, category, debtStatus, search } = req.query;
 
-  if (type && type !== 'all') {
-    list = list.filter(t => t.type === type);
+    if (type && type !== 'all') {
+      list = list.filter(t => t.type === type);
+    }
+
+    if (category && category !== 'all') {
+      list = list.filter(t => t.category === category);
+    }
+
+    if (debtStatus && debtStatus !== 'all') {
+      list = list.filter(t => t.debtStatus === debtStatus);
+    }
+
+    if (search && search.trim()) {
+      const q = search.trim().toLowerCase();
+      list = list.filter(t => 
+        (t.title && t.title.toLowerCase().includes(q)) ||
+        (t.description && t.description.toLowerCase().includes(q)) ||
+        (t.person && t.person.toLowerCase().includes(q))
+      );
+    }
+
+    const filteredSummary = calculateTotals(list);
+
+    res.json({
+      transactions: list,
+      filteredSummary
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message || 'Error fetching transactions' });
   }
-
-  if (category && category !== 'all') {
-    list = list.filter(t => t.category === category);
-  }
-
-  if (debtStatus && debtStatus !== 'all') {
-    list = list.filter(t => t.debtStatus === debtStatus);
-  }
-
-  if (search && search.trim()) {
-    const q = search.trim().toLowerCase();
-    list = list.filter(t => 
-      (t.title && t.title.toLowerCase().includes(q)) ||
-      (t.description && t.description.toLowerCase().includes(q)) ||
-      (t.person && t.person.toLowerCase().includes(q))
-    );
-  }
-
-  const filteredSummary = calculateTotals(list);
-
-  res.json({
-    transactions: list,
-    filteredSummary
-  });
 });
 
 // Add new transaction
-app.post('/api/transactions', authMiddleware, (req, res) => {
+app.post('/api/transactions', authMiddleware, async (req, res) => {
   try {
     const { type, category, amount, title, description, person, date, debtType, debtStatus } = req.body;
 
@@ -318,7 +335,7 @@ app.post('/api/transactions', authMiddleware, (req, res) => {
       return res.status(400).json({ error: 'Transaction title/purpose is required' });
     }
 
-    const newTx = store.addTransaction({
+    const newTx = await store.addTransaction({
       type,
       category,
       amount: numAmount,
@@ -338,10 +355,10 @@ app.post('/api/transactions', authMiddleware, (req, res) => {
 });
 
 // Update transaction
-app.put('/api/transactions/:id', authMiddleware, (req, res) => {
+app.put('/api/transactions/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const updated = store.updateTransaction(id, req.body);
+    const updated = await store.updateTransaction(id, req.body);
     res.json({ success: true, transaction: updated });
   } catch (err) {
     res.status(400).json({ error: err.message || 'Error updating transaction' });
@@ -349,10 +366,10 @@ app.put('/api/transactions/:id', authMiddleware, (req, res) => {
 });
 
 // Delete transaction
-app.delete('/api/transactions/:id', authMiddleware, (req, res) => {
+app.delete('/api/transactions/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const deleted = store.deleteTransaction(id);
+    const deleted = await store.deleteTransaction(id);
     res.json({ success: true, transaction: deleted });
   } catch (err) {
     res.status(400).json({ error: err.message || 'Error deleting transaction' });
@@ -360,11 +377,11 @@ app.delete('/api/transactions/:id', authMiddleware, (req, res) => {
 });
 
 // Settle Debt
-app.post('/api/transactions/:id/settle', authMiddleware, (req, res) => {
+app.post('/api/transactions/:id/settle', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
     const { settlementCategory } = req.body;
-    const settled = store.settleDebt(id, { settlementCategory });
+    const settled = await store.settleDebt(id, { settlementCategory });
     res.json({ success: true, transaction: settled });
   } catch (err) {
     res.status(400).json({ error: err.message || 'Error settling debt' });
@@ -372,9 +389,9 @@ app.post('/api/transactions/:id/settle', authMiddleware, (req, res) => {
 });
 
 // Reset data to defaults
-app.post('/api/reset-data', authMiddleware, (req, res) => {
+app.post('/api/reset-data', authMiddleware, async (req, res) => {
   try {
-    store.resetToDefault();
+    await store.resetToDefault();
     res.json({ success: true, message: 'Database reset to default sample records' });
   } catch (err) {
     res.status(500).json({ error: 'Failed to reset data' });
@@ -382,8 +399,9 @@ app.post('/api/reset-data', authMiddleware, (req, res) => {
 });
 
 // Export CSV
-app.get('/api/export/csv', authMiddleware, (req, res) => {
-  const transactions = store.getTransactions();
+app.get('/api/export/csv', authMiddleware, async (req, res) => {
+  try {
+    const transactions = await store.getTransactions();
   
   const headers = ['Date', 'Type', 'Category / Mode', 'Title', 'Amount', 'Person / Vendor', 'Debt Details', 'Notes', 'Created By'];
   const rows = transactions.map(t => {
@@ -411,10 +429,13 @@ app.get('/api/export/csv', authMiddleware, (req, res) => {
     ].join(',');
   });
 
-  const csvContent = [headers.join(','), ...rows].join('\r\n');
-  res.setHeader('Content-Type', 'text/csv');
-  res.setHeader('Content-Disposition', 'attachment; filename="student_org_finance_report.csv"');
-  res.send(csvContent);
+    const csvContent = [headers.join(','), ...rows].join('\r\n');
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', 'attachment; filename="student_org_finance_report.csv"');
+    res.send(csvContent);
+  } catch (err) {
+    res.status(500).json({ error: 'Failed to export CSV' });
+  }
 });
 
 // Fallback for SPA routing: serve index.html

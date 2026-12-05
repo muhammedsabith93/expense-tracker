@@ -588,10 +588,21 @@ async function checkAuthStatus() {
 // ================= DASHBOARD DATA & CALCULATIONS (LOCAL STORAGE POWERED) ================= //
 
 async function loadDashboardData() {
-  // 1. Load transactions from localStorage
-  allTransactions = loadTransactionsFromStorage();
+  // 1. Try loading from backend database (MongoDB Atlas / server) first
+  try {
+    const res = await apiFetch('/api/transactions');
+    if (res && Array.isArray(res.transactions)) {
+      allTransactions = res.transactions;
+      saveTransactionsToStorage(allTransactions);
+    } else {
+      allTransactions = loadTransactionsFromStorage();
+    }
+  } catch (err) {
+    // Fallback to localStorage if server is offline
+    allTransactions = loadTransactionsFromStorage();
+  }
 
-  // 2. Calculate totals and summary directly from localStorage data
+  // 2. Calculate totals and summary
   const summary = calculateTotals(allTransactions);
   updateSummaryUI(summary);
 
@@ -600,7 +611,7 @@ async function loadDashboardData() {
 
   const now = new Date();
   document.querySelectorAll('.last-updated-text').forEach(el => {
-    el.textContent = 'Saved in local storage at ' + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    el.textContent = 'Synced at ' + now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   });
 }
 
